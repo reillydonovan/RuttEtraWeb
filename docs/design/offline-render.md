@@ -57,6 +57,52 @@ window, |X|/fftSize. dB → bytes happens in the app with the patch's own thresh
 `audioThresholdDb` can change without a recompute; `audioFftSize` cannot (the render fails
 naming both sizes). A generator: `RuttEtraWebNIN/pipeline/fft_precompute.py`.
 
+## Audio analysis (alternative to fft_frames.bin)
+
+`"audio": "<url>"` in the job: a per-frame analysis JSON (`src/render/audioAnalysis.ts`), for a
+driver that has a music track's beat / onset / loudness rather than a reconstruction of
+Chrome's AnalyserNode. Give at most one of `fft` / `audio`.
+
+```json
+{ "format": "rutt-audio-analysis", "version": 1, "fps": 24, "frameCount": 480,
+  "loudness": [0.12, ...], "beat": [0, 1, ...], "onset": [0.0, 0.8, ...], "bands": [[...], ...] }
+```
+
+`loudness`, `beat` (0 or 1) and the optional `onset` and `bands` rows are 0..1, one entry per
+frame; anything else fails the render naming the field and frame (never clamped). `fps` must
+equal the job's and `frameCount` must cover it.
+
+- **Bands:** `bands` resampled (overlap-weighted) to the project's band count, or `loudness` in
+  every band when there are none, becomes the analyser's raw band levels. The project's
+  attack/release, gain and floor then apply as live, so the `audio` envelope, `audioBand` slots
+  and the graph's audio nodes read it through their usual code. Grouping and the dB threshold
+  are skipped (the levels are already 0..1).
+- **Beat:** a frame with `beat: 1` fires the beat pulse (the project's `beatEnabled` still gates
+  it); the spectral-flux detector does not run. The graph's onset node fires on that pulse.
+- **Onset** is carried, not read: it is for drivers and validation.
+
+## Preset
+
+`"preset"`: a built-in look by id or name (`src/ui/presets.ts`, e.g. `classic-1974`) or the URL
+of a `.preset.json`, applied after `project` the way the Presets panel applies one
+(`presetPatch`). A name that is not a built-in fails the render.
+
+## Self-driving mode (push)
+
+`"push": "<harness url>"`: the page renders frames 0..frameCount-1 itself, so a driver needs no
+browser automation, only a local server and a browser pointed at
+`/?render=offline&job=<url>&seed=<n>` (rutt-kit's `run.py` uses headless Chrome this way).
+
+| request | body |
+|---|---|
+| `POST <push>/status` | `{"state":"ready", frameCount, fps, gpu, size}` before frame 0 |
+| `POST <push>/frame?i=<i>&sha256=<pixel hash>&luma=<mean 0..1>` | the frame, `image/png` |
+| `POST <push>/status` | `{"state":"done", frames, elapsedMs, gpu, size}` after the last |
+| `POST <push>/status` | `{"state":"error", error}` on any failure after the job loaded |
+
+The next frame is drawn only after the harness answered the previous POST (its back-pressure).
+`document.title` follows: `ready`, `rendering i/n`, `done`, `error`.
+
 ## Stills (look copilot)
 
 A job with `"stills": true` (no frames / video) renders one still per call instead of a

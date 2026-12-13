@@ -13,6 +13,10 @@
  * and gets back the frame as a PNG plus a SHA-256 of its pixels (the determinism test
  * renders a job twice and compares those hashes).
  *
+ * Or, with `"push"` in the job, the page drives itself and POSTs each frame to a harness
+ * (`selfDrive`; no browser automation needed). Audio can also come from a per-frame
+ * beat/onset/loudness analysis (`"audio"`, ./audioAnalysis.ts) instead of fft_frames.bin.
+ *
  * fft_frames.bin (little-endian): "RWFF", u32 version=1, u32 fftSize, u32 sampleRate,
  * u32 fps, u32 frameCount; then frameCount x (fftSize/2) f32 bin magnitudes in dBFS
  * (Blackman window, |X|/fftSize, as Chrome's AnalyserNode computes before byte mapping);
@@ -20,6 +24,9 @@
  */
 import * as THREE from 'three';
 import type { FFTAnalyzer, OfflineSpectrumSource } from '../audio/FFTAnalyzer';
+import type { BeatDetector } from '../audio/BeatDetector';
+import { PRESETS } from '../ui/presets';
+import { levelsFromAnalysis, parseAudioAnalysis, type FramedLevels } from './audioAnalysis';
 import { DEFAULTS, presetPatch, type PerformanceProfileId, type Settings, type SettingsStore } from '../state/Settings';
 import type { RuttEtraScene } from '../renderer/RuttEtra';
 import { useOfflineDeterminism } from '../platform/determinism';
@@ -49,8 +56,19 @@ export interface OfflineJob {
   height: number;
   /** fft_frames.bin URL. Omit for a silent source: the analyser stays empty, every band 0. */
   fft?: string;
+  /** Per-frame audio analysis JSON URL (beat / onset / loudness, optional bands;
+   *  src/render/audioAnalysis.ts). The alternative to `fft`: give at most one. */
+  audio?: string;
   /** Optional .synth.json project applied before the first frame. */
   project?: string;
+  /** Optional look applied after `project`: a built-in preset id (src/ui/presets.ts, e.g.
+   *  "classic-1974") or the URL of a .preset.json (a Partial<Settings>). Loaded the way the
+   *  Presets panel loads one (`presetPatch`); a name that is not a built-in fails the render. */
+  preset?: string;
+  /** Self-driving mode: the page renders frames 0..frameCount-1 itself and POSTs each one to
+   *  this harness URL (see `selfDrive`), so a driver needs no browser automation at all --
+   *  only a local server and a browser pointed at the page. Omit for the Playwright drivers. */
+  push?: string;
   seed?: number;
   /** Start the active timeline at bar 0 (default true when the project has one). */
   playTimeline?: boolean;
@@ -115,6 +133,7 @@ export function lumaStats(px: Uint8Array): { mean: number; max: number } {
 export interface OfflineDeps {
   settings: SettingsStore;
   fft: FFTAnalyzer;
+  beat: BeatDetector;
   ruttEtra: RuttEtraScene;
   renderer: THREE.WebGLRenderer;
   canvas: HTMLCanvasElement;
@@ -194,12 +213,105 @@ function gpuString(renderer: THREE.WebGLRenderer): string {
   return ext ? String(gl.getParameter(ext.UNMASKED_RENDERER_WEBGL)) : String(gl.getParameter(gl.RENDERER));
 }
 
-export async function startOfflineRender(jobUrl: string, d: OfflineDeps): Promise<void> {
-  const job: OfflineJob = await (await fetch(jobUrl)).json();
-  const fft = job.fft ? parseFftFrames(await (await fetch(job.fft)).arrayBuffer()) : null;
-  if (fft && fft.fps !== job.fps) throw new Error(`fft file is ${fft.fps} fps, job is ${job.fps}`);
+/** fetch that fails on an HTTP error instead of handing back an error page as data. */
+async function fetchOk(url: string): Promise<Response> {
+  const r = await fetch(url);
+  if (!r.ok) throw new Error(`${url}: HTTP ${r.status}`);
+  return r;
+}
 
-  if (job.project) await d.openProject(await (await fetch(job.project)).text());
+/** A built-in preset id (or display name, any case) -> its values; a URL -> a .preset.json
+ *  (a Partial<Settings>, as "Save preset from project" writes). Anything else throws. */
+export async function resolvePreset(ref: string): Promise<Partial<Settings>> {
+  const want = ref.trim().toLowerCase();
+  const builtin = PRESETS.find((p) => p.id === want || p.name.toLowerCase() === want);
+  if (builtin) return builtin.values;
+  if (/\.json($|\?)/i.test(ref)) {
+    const v = await (await fetchOk(ref)).json();
+    if (!v || typeof v !== 'object' || Array.isArray(v)) throw new Error(`preset ${ref}: not a settings object`);
+    if ((v as Record<string, unknown>).type === 'ruttetra-project') throw new Error(`preset ${ref} is a project: pass it as "project"`);
+    return v as Partial<Settings>;
+  }
+  throw new Error(`preset "${ref}" is neither a built-in (${PRESETS.map((p) => p.id).join(', ')}) nor a .json URL`);
+}
+
+/** `base` + `/` + `path`, whatever trailing slash `base` has. */
+export function harnessUrl(base: string, path: string): string {
+  return `${base.replace(/\/+$/, '')}/${path.replace(/^\/+/, '')}`;
+}
+
+async function post(url: string, body: BodyInit, type: string): Promise<void> {
+  const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': type }, body });
+  if (!r.ok) throw new Error(`harness ${url}: HTTP ${r.status}`);
+}
+
+/** Tell the push harness this render failed (best effort) and mark the page. */
+export async function reportOfflineFailure(push: string | undefined, err: unknown): Promise<void> {
+  const msg = err instanceof Error ? (err.stack ?? err.message) : String(err);
+  (window as unknown as { __ruttOfflineError: string }).__ruttOfflineError = msg;
+  document.title = 'error';
+  if (push) {
+    try { await post(harnessUrl(push, 'status'), JSON.stringify({ state: 'error', error: msg }), 'application/json'); } catch { /* harness gone */ }
+  }
+}
+
+/**
+ * Self-driving render (`"push"` in the job): frames 0..frameCount-1 in order, each POSTed to
+ * `<push>/frame?i=<i>&sha256=<pixel hash>&luma=<mean>` as image/png, the next frame only after
+ * the harness answered (its back-pressure). Status goes to `<push>/status` as JSON:
+ * `{state:'ready', frameCount, fps, gpu, size}` first, `{state:'done', frames, elapsedMs, ...}`
+ * last, or `{state:'error', error}`. document.title follows: ready / rendering i/n / done / error.
+ */
+async function selfDrive(
+  job: OfflineJob,
+  render: (i: number) => Promise<{ png: Uint8Array; sha256: string; luma: number }>,
+  gpu: string,
+  size: [number, number],
+): Promise<void> {
+  const push = job.push!;
+  const t0 = performance.now();
+  const status = (o: Record<string, unknown>) => post(harnessUrl(push, 'status'), JSON.stringify(o), 'application/json');
+  try {
+    await status({ state: 'ready', frameCount: job.frameCount, fps: job.fps, gpu, size });
+    for (let i = 0; i < job.frameCount; i++) {
+      const f = await render(i);
+      await post(harnessUrl(push, `frame?i=${i}&sha256=${f.sha256}&luma=${f.luma.toFixed(5)}`),
+        f.png as Uint8Array<ArrayBuffer>, 'image/png');
+      document.title = `rendering ${i + 1}/${job.frameCount}`;
+    }
+    await status({ state: 'done', frames: job.frameCount, elapsedMs: Math.round(performance.now() - t0), gpu, size });
+    document.title = 'done';
+  } catch (e) {
+    await reportOfflineFailure(push, e);
+  }
+}
+
+export async function startOfflineRender(jobUrl: string, d: OfflineDeps): Promise<void> {
+  const job: OfflineJob = await (await fetchOk(jobUrl)).json();
+  try {
+    await setUp(job, d);
+  } catch (e) {
+    await reportOfflineFailure(job.push, e);
+    throw e;
+  }
+}
+
+async function setUp(job: OfflineJob, d: OfflineDeps): Promise<void> {
+  if (job.fft && job.audio) throw new Error('offline job: give at most one of fft / audio');
+  const fft = job.fft ? parseFftFrames(await (await fetchOk(job.fft)).arrayBuffer()) : null;
+  if (fft && fft.fps !== job.fps) throw new Error(`fft file is ${fft.fps} fps, job is ${job.fps}`);
+  let levels: FramedLevels | null = null;
+  if (job.audio) {
+    const a = parseAudioAnalysis(await (await fetchOk(job.audio)).json());
+    if (a.fps !== job.fps) throw new Error(`audio analysis is ${a.fps} fps, job is ${job.fps}`);
+    if (!job.stills && a.frameCount < job.frameCount) {
+      throw new Error(`audio analysis has ${a.frameCount} frames, job renders ${job.frameCount}`);
+    }
+    levels = levelsFromAnalysis(a);
+  }
+
+  if (job.project) await d.openProject(await (await fetchOk(job.project)).text());
+  if (job.preset) d.settings.patch(presetPatch(await resolvePreset(job.preset)));
   // The output size is the job's, at scale 1, whatever the project or this machine prefers.
   d.settings.set('renderResolutionId', 'custom');
   d.settings.set('renderResolutionCustomW', job.width);
@@ -208,6 +320,11 @@ export async function startOfflineRender(jobUrl: string, d: OfflineDeps): Promis
   if (job.profile) d.setPerformanceProfile(job.profile); // resizes
   d.resize();
   if (fft) d.fft.attachOfflineSpectrum(fft);
+  if (levels) {
+    const l = levels;
+    d.fft.attachOfflineLevels(l);
+    d.beat.useOfflineBeats(() => l.beat());
+  }
 
   const tex = new THREE.Texture();
   tex.minFilter = THREE.LinearFilter;
@@ -254,13 +371,17 @@ export async function startOfflineRender(jobUrl: string, d: OfflineDeps): Promis
   const timeline = !job.stills && job.playTimeline !== false ? d.playTimelineFromStart() : false;
   let nextFrame = 0;
 
-  /** The frame just drawn: PNG (base64) + SHA-256 of the raw RGBA pixels. */
-  async function capture(): Promise<{ png: string; sha256: string; px: Uint8Array }> {
+  /** The frame just drawn: PNG bytes + SHA-256 of the raw RGBA pixels. */
+  async function captureBytes(): Promise<{ png: Uint8Array; sha256: string; px: Uint8Array }> {
     const gl = d.renderer.getContext();
     const px = new Uint8Array(d.canvas.width * d.canvas.height * 4);
     gl.readPixels(0, 0, d.canvas.width, d.canvas.height, gl.RGBA, gl.UNSIGNED_BYTE, px);
     const png = await new Promise<Blob>((res, rej) => d.canvas.toBlob((b) => (b ? res(b) : rej(new Error('toBlob failed'))), 'image/png'));
-    return { png: toBase64(new Uint8Array(await png.arrayBuffer())), sha256: await sha256Hex(px), px };
+    return { png: new Uint8Array(await png.arrayBuffer()), sha256: await sha256Hex(px), px };
+  }
+  async function capture(): Promise<{ png: string; sha256: string; px: Uint8Array }> {
+    const c = await captureBytes();
+    return { ...c, png: toBase64(c.png) };
   }
 
   // Stills: source images decoded once each (a set uses a handful), one texture re-pointed per still.
@@ -293,41 +414,56 @@ export async function startOfflineRender(jobUrl: string, d: OfflineDeps): Promis
     return { png, sha256, stats: lumaStats(px) };
   }
 
-  (window as unknown as { __ruttOffline: unknown }).__ruttOffline = {
+  const api = {
     job,
     gpu: gpuString(d.renderer),
     timeline,
     size: () => [d.canvas.width, d.canvas.height],
     async renderFrame(i: number): Promise<{ png: string; sha256: string }> {
-      if (job.stills) throw new Error('renderFrame() on a stills job: use still()');
-      let bmp: ImageBitmap | null = null;
-      if (job.video) {
-        const w = await videoFrame(i);
-        tex.image = w.canvas;
-        tex.needsUpdate = true;
-        d.ruttEtra.setExternalVideoTexture(tex, w.canvas.width, w.canvas.height);
-      } else {
-        const src = Math.min(i, job.frameCount - 1) + 1;
-        const blob = await (await fetch(job.frames!.replace('{i}', String(src).padStart(pad, '0')))).blob();
-        bmp = await createImageBitmap(blob, { imageOrientation: 'from-image', colorSpaceConversion: 'none' });
-        tex.image = bmp;
-        tex.needsUpdate = true;
-        d.ruttEtra.setExternalVideoTexture(tex, bmp.width, bmp.height);
-      }
-      fft?.setFrame(i);
-      renderTimeMs = (i / job.fps) * 1000;
-      // The timeline advances by dt each step; a render that starts at frame N (or jumps)
-      // seeks it so frame N shows what it shows in a full render.
-      if (timeline && i !== nextFrame) d.seekTimeline(i / job.fps);
-      nextFrame = i + 1;
-      d.step(1 / job.fps, i / job.fps);
-      lastBitmap?.close();
-      lastBitmap = bmp;
+      await drawFrame(i);
       const { png, sha256 } = await capture();
       return { png, sha256 };
     },
     still,
     profile: job.profile ?? null,
   };
+  (window as unknown as { __ruttOffline: unknown }).__ruttOffline = api;
+
+  /** Frame i: source frame i, spectrum/analysis frame i, t = i / fps, one fixed step. */
+  async function drawFrame(i: number): Promise<void> {
+    if (job.stills) throw new Error('renderFrame() on a stills job: use still()');
+    let bmp: ImageBitmap | null = null;
+    if (job.video) {
+      const w = await videoFrame(i);
+      tex.image = w.canvas;
+      tex.needsUpdate = true;
+      d.ruttEtra.setExternalVideoTexture(tex, w.canvas.width, w.canvas.height);
+    } else {
+      const src = Math.min(i, job.frameCount - 1) + 1;
+      const blob = await (await fetch(job.frames!.replace('{i}', String(src).padStart(pad, '0')))).blob();
+      bmp = await createImageBitmap(blob, { imageOrientation: 'from-image', colorSpaceConversion: 'none' });
+      tex.image = bmp;
+      tex.needsUpdate = true;
+      d.ruttEtra.setExternalVideoTexture(tex, bmp.width, bmp.height);
+    }
+    fft?.setFrame(i);
+    levels?.setFrame(i);
+    renderTimeMs = (i / job.fps) * 1000;
+    // The timeline advances by dt each step; a render that starts at frame N (or jumps)
+    // seeks it so frame N shows what it shows in a full render.
+    if (timeline && i !== nextFrame) d.seekTimeline(i / job.fps);
+    nextFrame = i + 1;
+    d.step(1 / job.fps, i / job.fps);
+    lastBitmap?.close();
+    lastBitmap = bmp;
+  }
+
   document.title = 'ready';
+  if (job.push) {
+    void selfDrive(job, async (i) => {
+      await drawFrame(i);
+      const c = await captureBytes();
+      return { png: c.png, sha256: c.sha256, luma: lumaStats(c.px).mean };
+    }, api.gpu, [d.canvas.width, d.canvas.height]);
+  }
 }

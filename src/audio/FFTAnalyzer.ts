@@ -26,6 +26,7 @@
 
 import { BandCount, BandSpacing, FftSize } from '../state/Settings';
 import { renderDemoBeat } from './demoBeat';
+import type { OfflineLevelsSource } from '../render/audioAnalysis';
 
 export type AudioInput = 'mic' | 'tab' | 'file' | 'demo' | 'none' | MediaStream;
 
@@ -79,6 +80,8 @@ export class FFTAnalyzer {
   private kind: string = 'none';
   private listeners = new Set<FftAnalyzerListener>();
   private offline: OfflineSpectrumSource | null = null;
+  /** Offline render with a per-frame audio analysis: raw band levels come from here. */
+  private offlineLevels: OfflineLevelsSource | null = null;
 
   constructor() {
     this.bands = new Float32Array(this.bandCount);
@@ -86,7 +89,7 @@ export class FFTAnalyzer {
   }
 
   get running(): boolean {
-    return this.source != null || this.offline != null;
+    return this.source != null || this.offline != null || this.offlineLevels != null;
   }
 
   /** Offline render only: read spectra from `src` instead of an AnalyserNode. */
@@ -96,6 +99,15 @@ export class FFTAnalyzer {
     this.fftBuffer = new Uint8Array(src.fftSize / 2);
     this.kind = 'file';
     this.recomputeBandIndices();
+    this.notify();
+  }
+
+  /** Offline render only: raw band levels from a per-frame audio analysis
+   *  (src/render/audioAnalysis.ts). Grouping and the dB threshold are skipped (the analysis is
+   *  already in 0..1 bands); attack/release, gain and floor apply as live. */
+  attachOfflineLevels(src: OfflineLevelsSource): void {
+    this.offlineLevels = src;
+    this.kind = 'file';
     this.notify();
   }
 
@@ -293,6 +305,11 @@ export class FFTAnalyzer {
 
   /** Sample the analyser, group into bands, smooth. Call once per frame. */
   tick(dtSec: number): void {
+    if (this.offlineLevels) {
+      this.offlineLevels.levels(this.bandsRaw);
+      this.smooth(dtSec);
+      return;
+    }
     if (this.offline) {
       if (!this.fftBuffer || this.fftBuffer.length * 2 !== this.offline.fftSize) {
         throw new Error(`offline render: the project's FFT size (${this.fftSize}) differs from the `
@@ -319,8 +336,12 @@ export class FFTAnalyzer {
       const raw = count > 0 ? (sum / count) / 255 : 0;
       this.bandsRaw[b] = raw;
     }
+    this.smooth(dtSec);
+  }
 
-    // Apply attack/release smoothing per band, plus gain/floor.
+  /** Attack/release smoothing per band, plus gain/floor: bandsRaw -> bands. */
+  private smooth(dtSec: number): void {
+    const N = this.bandCount;
     const attackK = 1 - Math.exp(-(dtSec * 1000) / Math.max(1, this.shape.attackMs));
     const releaseK = 1 - Math.exp(-(dtSec * 1000) / Math.max(1, this.shape.releaseMs));
     for (let b = 0; b < N; b++) {

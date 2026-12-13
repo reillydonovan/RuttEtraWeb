@@ -2232,7 +2232,7 @@ async function bootSynth(): Promise<void> {
     const jobUrl = params.get('job');
     if (!jobUrl) throw new Error('?render=offline needs &job=<url of the job JSON>');
     await startOfflineRender(jobUrl, {
-      settings, fft: io.fft, ruttEtra, renderer, canvas, resize,
+      settings, fft: io.fft, beat: io.beat, ruttEtra, renderer, canvas, resize,
       openProject: (text) => projectStore.openFromText(text, 'offline-job'),
       playTimelineFromStart: () => {
         if (!sequencer.timeline) return false;

@@ -28,7 +28,14 @@ export class BeatDetector {
   private sensitivity = 1.4;
   private enabled = false;
 
+  /** Offline render with a per-frame audio analysis: beats come from the file. */
+  private offlineBeat: (() => boolean) | null = null;
+
   constructor(private fft: FFTAnalyzer) {}
+
+  /** Offline render only (src/render/audioAnalysis.ts): a frame the analysis marks as a beat
+   *  fires the pulse; the spectral-flux detector does not run. `beatEnabled` still gates it. */
+  useOfflineBeats(isBeat: () => boolean): void { this.offlineBeat = isBeat; }
 
   setEnabled(on: boolean): void { this.enabled = on; if (!on) this.pulse = 0; }
   setSensitivity(s: number): void { this.sensitivity = s; }
@@ -38,6 +45,13 @@ export class BeatDetector {
       this.pulse = Math.max(0, this.pulse - PULSE_DECAY * dtSec);
     }
     if (!this.enabled || !this.fft.running) return;
+    if (this.offlineBeat) {
+      if (this.offlineBeat()) {
+        this.lastBeatAt = nowMs();
+        this.pulse = 1.0;
+      }
+      return;
+    }
 
     const bands = this.fft.bands;
     const N = bands.length;
