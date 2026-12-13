@@ -332,6 +332,11 @@ async function setUp(job: OfflineJob, d: OfflineDeps): Promise<void> {
   tex.colorSpace = THREE.SRGBColorSpace;
   tex.generateMipmaps = false;
   tex.flipY = false; // UNPACK_FLIP_Y is not applied to ImageBitmaps; decoded upright this reads right side up (checked against testsrc2 2026-10-18). mirrorH defaults ON: a patch sets it off for an unmirrored read
+  // Decoded video frames arrive as canvases, and UNPACK_FLIP_Y DOES apply to a canvas: they need
+  // flipY on to read upright (checked 2026-12-13 with a red-top-left / white-bottom-right pattern
+  // rendered flat and front-on; with flipY off the video path rendered upside down).
+  const videoTex = tex.clone();
+  videoTex.flipY = true;
   const pad = job.pad ?? 5;
   let lastBitmap: ImageBitmap | null = null;
   if (job.stills ? !!(job.frames || job.video) : !job.frames === !job.video) {
@@ -435,9 +440,9 @@ async function setUp(job: OfflineJob, d: OfflineDeps): Promise<void> {
     let bmp: ImageBitmap | null = null;
     if (job.video) {
       const w = await videoFrame(i);
-      tex.image = w.canvas;
-      tex.needsUpdate = true;
-      d.ruttEtra.setExternalVideoTexture(tex, w.canvas.width, w.canvas.height);
+      videoTex.image = w.canvas;
+      videoTex.needsUpdate = true;
+      d.ruttEtra.setExternalVideoTexture(videoTex, w.canvas.width, w.canvas.height);
     } else {
       const src = Math.min(i, job.frameCount - 1) + 1;
       const blob = await (await fetch(job.frames!.replace('{i}', String(src).padStart(pad, '0')))).blob();
