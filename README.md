@@ -53,6 +53,28 @@ Open **http://localhost:5190** and pick a source on the intro screen. **Pattern*
 
 Desktop Chrome or Edge is the main target, and every feature works there. Firefox and Safari run the core synth, camera, recording and sharing; Web MIDI isn't available in Safari, and tab-audio capture is limited outside Chromium. The phone layout is tested in emulation and should be considered early.
 
+## Offline render
+
+The synth normally runs live, at whatever rate the machine manages. `?render=offline` runs it the
+other way round: **frame-stepped and deterministic**, so the same job renders the same pixels every
+time and a four-minute piece comes out frame-exact rather than whatever real time allowed.
+
+The page steps its own clock to `t = i / fps` and draws output frame `i` from source frame `i` — a
+video decoded in order with WebCodecs, never `video.currentTime` seeking. Audio comes either from a
+precomputed spectrum file (`fft_frames.bin`) or a per-frame beat/onset/loudness analysis, fed where
+the `AnalyserNode` sits live, so band grouping, smoothing, attack and release all behave exactly as
+they do on stage. Timeline automation runs too, so a camera move keyed in bars lands on the music.
+
+In `"push"` mode the page drives itself and POSTs each frame to a harness, which needs no browser
+automation at all. A software WebGL renderer fails the run rather than quietly producing different
+pixels.
+
+Live mode is unchanged: the offline path is inert unless `render=offline` is in the URL, and it
+reaches the engine through optional injection points that default to null.
+
+Design notes: [`docs/design/offline-render.md`](docs/design/offline-render.md). The driver lives in
+[`tools/offline-render`](tools/offline-render/).
+
 ## Companion tools
 
 These live under `tools/`, each with its own `package.json` and README. None of them is needed to run the synth.
@@ -63,6 +85,7 @@ These live under `tools/`, each with its own `package.json` and README. None of 
 | [`tools/mcp-server`](tools/mcp-server/README.md) | MCP server that relays an AI client's tool calls to the open app |
 | [`tools/cv-bridge`](tools/cv-bridge/README.md) | Reference Python scripts: Raspberry Pi ADCs → OSC |
 | [`tools/tutorials`](tools/tutorials/README.md) | The pipeline that records the video course (Playwright tours + TTS + ffmpeg) |
+| [`tools/offline-render`](tools/offline-render/) | Drives a headless browser to render a video through a look frame-exactly, off the clock |
 
 ## How the code is organised
 
